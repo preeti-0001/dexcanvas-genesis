@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dexcanvas-genesis"
+version = "0.1.0"
+description = "Remote-streaming DexCanvas trajectory loader and Genesis replay"
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    "numpy",
+    "scipy",
+    "pyarrow>=15",
+    "huggingface_hub>=1.5.0",   # Storage Buckets API landed in 1.5.0
+    "trimesh",
+    "fast-simplification",      # optional mesh decimation for the 500k-triangle objects
+]
+
+[project.optional-dependencies]
+# Install PyTorch (CUDA build) first, see README, then:  pip install -e ".[genesis]"
+genesis = ["genesis-world"]
+dev = ["pytest"]
+
+[project.scripts]
+dexcanvas = "dexcanvas.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

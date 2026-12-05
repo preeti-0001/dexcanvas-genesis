@@ -1,0 +1,12 @@
+numpy
+scipy
+pyarrow>=15
+huggingface_hub>=1.5.0
+trimesh
+fast-simplification
+
+[dev]
+pytest
+
+[genesis]
+genesis-world

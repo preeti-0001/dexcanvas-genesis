@@ -1,0 +1,2 @@
+[console_scripts]
+dexcanvas = dexcanvas.cli:main
