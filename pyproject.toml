@@ -10,6 +10,7 @@ requires-python = ">=3.10,<3.14"
 dependencies = [
     "numpy",
     "scipy",
+    "scikit-learn",
     "pyarrow>=15",
     "huggingface_hub>=1.5.0",   # Storage Buckets API landed in 1.5.0
     "trimesh",

@@ -155,7 +155,8 @@ def cmd_ml(s: Settings, a) -> int:
         _, _, loader, assets = _services(s)
         pp, thr, out = PhysicalParams(), GeoThresholds(), Path(a.out)
         vocab = a.action_vocab.split(",") if a.action_vocab else []
-        for tid in a.trajectory_ids:
+        for tid in range(1,a.last_trajectory_id,1):
+            tid = f"traj_{tid:08g}"
             t = loader.load(tid)
             runner = None
             if not a.geometry_only:
@@ -306,7 +307,7 @@ def main(argv: list[str] | None = None) -> int:
     sp = sub.add_parser("ml", help="learned finger-subset selector")
     ms = sp.add_subparsers(dest="ml_cmd", required=True)
     b = ms.add_parser("build", help="label all 31 finger subsets of trajectories -> JSONL")
-    b.add_argument("trajectory_ids", nargs="+"); b.add_argument("--out", default="ml_rows.jsonl")
+    b.add_argument("--last_trajectory_id",type=int,choices=range(1, 111857),default=10); b.add_argument("--out", default="ml_rows.jsonl")
     b.add_argument("--geometry-only", action="store_true"); b.add_argument("--cpu", action="store_true")
     b.add_argument("--physical-budget", type=int, default=8)
     b.add_argument("--action-vocab", help="comma list of action labels, e.g. pinch,power")

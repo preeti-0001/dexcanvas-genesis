@@ -196,7 +196,7 @@ object geometry + task --> [ml: RandomForest/XGBoost] --> FingerConfig --> [poli
 
 ```bash
 # 1. label all 31 finger subsets per trajectory (geometry metrics + Genesis pick-and-drop)
-dexcanvas ml build traj_00000001 traj_00000002 ... --out rows.jsonl --action-vocab pinch,power
+dexcanvas ml build --last_trajectory_id 18 --out rows.jsonl --action-vocab pinch,power
 #    add --geometry-only to skip Genesis (labels then come from geometry alone)
 # 2. grouped cross-validation report, then fit and save
 dexcanvas ml train --data rows.jsonl --out finger_selector.joblib --feature-set base --action-vocab pinch,power
