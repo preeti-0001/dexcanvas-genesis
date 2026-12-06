@@ -1,6 +1,6 @@
 /.pytest_cache
 /.venvs
-# */*/__pycache__
-# *.pyc
-# *.cpython-312.pyc
+*/*/__pycache__
+*.pyc
+*.cpython-312.pyc
 rows.jsonl
