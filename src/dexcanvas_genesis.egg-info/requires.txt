@@ -1,5 +1,6 @@
 numpy
 scipy
+scikit-learn
 pyarrow>=15
 huggingface_hub>=1.5.0
 trimesh

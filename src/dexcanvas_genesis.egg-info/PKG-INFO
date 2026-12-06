@@ -5,6 +5,7 @@ Summary: Remote-streaming DexCanvas trajectory loader and Genesis replay
 Requires-Python: <3.14,>=3.10
 Requires-Dist: numpy
 Requires-Dist: scipy
+Requires-Dist: scikit-learn
 Requires-Dist: pyarrow>=15
 Requires-Dist: huggingface_hub>=1.5.0
 Requires-Dist: trimesh
