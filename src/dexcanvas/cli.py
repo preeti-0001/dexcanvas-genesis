@@ -103,6 +103,39 @@ def cmd_replay(s: Settings, a) -> int:
     return 0
 
 
+def cmd_grasp(s: Settings, a) -> int:
+    """Minimum-finger analysis: importance -> geometry -> (optional) Genesis pick-and-drop."""
+    from .grasp.geometry_eval import GeoThresholds
+    from .grasp.physical import PhysicalParams, build_plan, run_in_genesis
+    from .grasp.select import report, select_minimum_fingers
+
+    _, _, loader, assets = _services(s)
+    t = loader.load(a.trajectory_id)
+    pp = PhysicalParams(lift_m=a.lift, transport_m=a.transport, friction=a.friction)
+    thr = GeoThresholds(coverage=a.min_coverage, opposition=a.min_opposition,
+                        force_balance=a.min_force_balance, torque_balance=a.min_torque_balance,
+                        persistence=a.min_persistence)
+    print(f"{t.trajectory_id}: {t.object_category}, {t.num_frames} frames")
+
+    runner = None
+    if not a.geometry_only:
+        shape, _ = assets.match_hand_shape(t.mano_shape)
+        urdf = assets.hand_urdf(shape)
+        mesh = assets.object_mesh(t.object_category, max_faces=a.max_faces or None)
+        plan = build_plan(t, pp)
+        work = s.cache_dir / "grasp_work"
+        print(f"plan: grasp frame {plan.grasp_frame}, {len(plan.phase)} sim steps per run")
+
+        def runner(fingers, removed):
+            print(f"  physical run: keep {'+'.join(fingers)}", flush=True)
+            return run_in_genesis(t, plan, urdf, mesh, fingers, removed, work, pp,
+                                  show_viewer=a.viewer, cpu=a.cpu)
+
+    sel = select_minimum_fingers(t, runner, pp, thr, max_runs=a.max_runs, run_control=not a.no_control)
+    print(report(sel))
+    return 0
+
+
 def cmd_official(s: Settings, a) -> int:
     from .official import prepare_and_run
 
@@ -159,6 +192,23 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--validate-sim", action="store_true", help="compare Genesis FK to recorded keypoints")
     sp.add_argument("--dry-run", action="store_true", help="load + data checks only, no Genesis")
     sp.set_defaults(fn=cmd_replay)
+
+    sp = sub.add_parser("grasp", help="minimum-finger analysis")
+    sp.add_argument("trajectory_id")
+    sp.add_argument("--geometry-only", action="store_true", help="stages 1-2 only, no Genesis")
+    sp.add_argument("--max-runs", type=int, default=12, help="cap on physical runs")
+    sp.add_argument("--no-control", action="store_true", help="skip the all-fingers control run")
+    sp.add_argument("--viewer", action="store_true"); sp.add_argument("--cpu", action="store_true")
+    sp.add_argument("--max-faces", type=int, default=20_000, help="object mesh face cap for physics")
+    sp.add_argument("--lift", type=float, default=0.10, help="lift height, m")
+    sp.add_argument("--transport", type=float, default=0.15, help="transport distance along +x, m")
+    sp.add_argument("--friction", type=float, default=1.0)
+    sp.add_argument("--min-coverage", type=float, default=0.4)
+    sp.add_argument("--min-opposition", type=float, default=0.5)
+    sp.add_argument("--min-force-balance", type=float, default=0.5)
+    sp.add_argument("--min-torque-balance", type=float, default=0.5)
+    sp.add_argument("--min-persistence", type=float, default=0.8)
+    sp.set_defaults(fn=cmd_grasp)
 
     sp = sub.add_parser("official")
     sp.add_argument("trajectory_id")

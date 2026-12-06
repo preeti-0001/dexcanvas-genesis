@@ -84,7 +84,7 @@ dexcanvas replay traj_00000001 --dry-run               # 4. load + assets + chec
 dexcanvas replay traj_00000001 --validate-sim --no-viewer   # 5. Genesis FK vs recorded keypoints
 dexcanvas replay traj_00000001                         # 6. interactive viewer
 dexcanvas replay traj_00000001 --record out.mp4 --speed 0.25   # 7. slow-motion video
-dexcanvas official traj_00000001   # 8. authors' replay as reference
+dexcanvas official traj_00000001 --python ~/venvs/rerun/bin/python   # 8. authors' replay as reference
 dexcanvas clean                                        # wipe the temp cache
 ```
 
@@ -138,3 +138,46 @@ Written without access to your machine, Genesis, pyarrow or the network from the
 - Whether the URDF joint limits/axes match `urdf_dof` exactly is what `--validate-sim` tests.
 - The `official` command assumes `replay_rerun.py` is run from a root containing `data/` and
   `assets/`, as the dataset card shows; its own `requirements.txt` should live in a separate venv.
+
+## 8. Minimum-finger analysis (`dexcanvas grasp`)
+
+```bash
+dexcanvas grasp traj_00000001 --geometry-only      # stages 1-2, no Genesis, seconds
+dexcanvas grasp traj_00000001                      # + control run and Genesis pick-and-drop
+dexcanvas grasp traj_00000001 --max-runs 6 --lift 0.08 --transport 0.12 --friction 1.2
+```
+
+Pipeline (`src/dexcanvas/grasp/`):
+
+1. **`importance.py`**: per finger that touches the object, four criteria from the recorded contacts:
+   *area* (contact-point count, the only area information the release provides), *spatial
+   uniqueness* (share of its points, in the object frame, farther than 1.5 cm from every other
+   contact), *temporal persistence* (share of contact frames it is active), *temporal overlap*
+   (how many other fingers are active while it is). Importance = mean of area, uniqueness,
+   persistence and (1 - overlap). The lowest score is removed first.
+2. **`geometry_eval.py`**: every subset of the touching fingers, smallest first (ties: most
+   important fingers first), scored by coverage, opposition, force-balance proxy, torque-balance
+   proxy and temporal persistence; a configuration must meet all five thresholds
+   (`--min-coverage` etc., defaults 0.4 / 0.5 / 0.5 / 0.5 / 0.8). Palm contacts are never removed.
+3. **`physical.py` + `urdf_edit.py`**: removed fingers are deleted from the URDF (joint chain and
+   links), then approach -> close -> lift -> hold -> transport -> place -> release -> settle runs in
+   Genesis with gravity and a ground plane at the object's start height. Measured: contact
+   stability (share of carry steps with >= 2 fingers touching), slip (object drift in the hand
+   frame), lift success, drop, and placement error.
+4. **`select.py`**: tries geometry-passing configurations in order and keeps the first that passes
+   the physical task, so the answer is the fewest fingers that pass both. A **control run with all
+   fingers** goes first: if it fails, the report says so, because then the physical setup (gains,
+   friction, contact query), not the grasp, is what failed.
+
+Limits to keep in mind:
+
+- All thresholds, weights and the 1.5 cm radius are defaults to tune, not values from the paper.
+- The torque proxy is taken about the object-frame origin, which is the mesh origin, not
+  necessarily the centre of mass. Force direction signs follow `total_force_world_n` as recorded.
+- Palm contacts count for stability but not as fingers. A grasp that depends on the palm will show
+  as needing "zero" fingers' worth of opposition: check the palm contribution by hand.
+- PD gains in `PhysicalParams` are untuned guesses, and the Genesis calls (contact query, friction
+  material, URDF edit loading) were **not executed** here. The offline tests cover the planner,
+  scoring, URDF edit and selection logic; the first Genesis run is the real test.
+- The pick-and-drop moves the wrist rigidly from the grasp pose. It does not re-plan the grasp,
+  so a small gains problem can look like a grasp failure; compare against the control run.
