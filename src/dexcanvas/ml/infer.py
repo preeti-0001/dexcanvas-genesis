@@ -18,7 +18,7 @@ from ..grasp.physical import PhysicalParams
 from ..interface import FingerConfig, all_subsets
 from ..model import Trajectory
 from . import features as F
-from .dataset import label_trajectory, trajectory_rows
+from .dataset import label_trajectory, needs_demo, trajectory_rows
 
 
 def load_bundle(path: Path) -> dict:
@@ -38,7 +38,7 @@ class Prediction:
 
 def _subset_rows(bundle: dict, obj_points: np.ndarray, task: dict[str, float],
                  trajectory: Trajectory | None, pp: PhysicalParams, thr: GeoThresholds) -> list[dict]:
-    if bundle["feature_set"] == "contact":
+    if needs_demo(bundle["feature_set"]):
         if trajectory is None:
             raise ValueError("this model uses contact features: pass a demonstration trajectory, "
                              "or train/use a 'base' model for objects without one")

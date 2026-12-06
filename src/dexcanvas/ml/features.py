@@ -14,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 from scipy.spatial import ConvexHull
+from scipy.spatial.transform import Rotation
 
 from ..analysis import finger_of  # noqa: F401  (re-exported for convenience)
 from ..grasp.geometry_eval import GeometricMetrics
@@ -110,6 +111,42 @@ def contact_features(t: Trajectory, imp: FingerImportance) -> dict[str, float]:
     out["c_contact_frame_frac"] = float(np.mean(np.diff(c.frame_ptr) > 0)) if t.num_frames else 0.0
     out["c_peak_force_n"] = float(mag.max()) if len(mag) else 0.0
     out["c_mean_points_per_record"] = float(np.diff(c.point_ptr).mean()) if c.num_records else 0.0
+    return out
+
+
+def contact_location_features(t: Trajectory, obj_points: np.ndarray) -> dict[str, float]:
+    """Where each finger touches, in the object's own PCA frame (rotation/sign invariant).
+
+    c_loc_<finger>_a1..a3: mean |coordinate| of that finger's contact points along the object's
+    principal axes, divided by the object's half-length (0 if the finger never touches).
+    c_loc_spread: mean pairwise distance between per-finger contact centroids / half-length.
+    """
+    out = {f"c_loc_{f}_a{k}": 0.0 for f in FINGERS for k in (1, 2, 3)}
+    out["c_loc_spread"] = 0.0
+    c = t.contacts
+    if not c.num_records or not len(c.points) or len(obj_points) < 4:
+        return out
+    ctr = obj_points.mean(axis=0)
+    _, sv, vt = np.linalg.svd(obj_points - ctr, full_matrices=False)
+    ext = (obj_points - ctr) @ vt.T
+    half = max(float((ext.max(0) - ext.min(0)).max()) / 2.0, 1e-6)
+
+    npts = np.diff(c.point_ptr)
+    pf = c.point_frames()
+    p_obj = Rotation.from_rotvec(t.object_rotvec[pf]).inv().apply(c.points - t.object_pos[pf])
+    fidx = np.repeat(record_finger_index(c), npts)
+    cents = []
+    for i, f in enumerate(FINGERS):
+        m = fidx == i
+        if not m.any():
+            continue
+        q = (p_obj[m] - ctr) @ vt.T / half
+        for k in range(3):
+            out[f"c_loc_{f}_a{k + 1}"] = float(np.abs(q[:, k]).mean())
+        cents.append(q.mean(axis=0))
+    if len(cents) > 1:
+        d = [np.linalg.norm(a - b) for j, a in enumerate(cents) for b in cents[j + 1:]]
+        out["c_loc_spread"] = float(np.mean(d))
     return out
 
 

@@ -112,7 +112,10 @@ def cross_validate(rows: list[dict], feature_set: str, backend: str = "rf", n_sp
 
     Xt, yt, gt, _, _ = trajectory_matrix(rows, feature_set)
     tf = _folds(gt, n_splits) if len(yt) else None
-    if tf is None or len(yt) < 4:
+    if Xt.shape[1] == 0:
+        out["min_count"] = {"n": int(len(yt)), "note": "feature set has no per-trajectory columns; "
+                            "only the subset indicator is available, so no regressor is fitted"}
+    elif tf is None or len(yt) < 4:
         out["min_count"] = {"error": "too few uncensored trajectories / objects for min-count CV"}
     else:
         pred = np.zeros(len(yt))
@@ -144,3 +147,27 @@ def fit_and_save(rows: list[dict], path: Path, feature_set: str, backend: str, a
     path.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(bundle, path)
     return bundle
+
+
+def evaluate_bundle(bundle: dict, rows: list[dict], thr: float | None = None) -> dict:
+    """Score a trained bundle on rows it has never seen (new objects / another dataset).
+
+    Rows must carry every column the bundle was trained on; use the same feature builder."""
+    thr = bundle["threshold"] if thr is None else thr
+    cols = bundle["clf_cols"]
+    missing = [c for c in cols if c not in rows[0]["features"]]
+    if missing:
+        return {"error": f"rows lack {len(missing)} trained columns, e.g. {missing[:3]}"}
+    use = [r for r in rows if r["feasible"] is not None]
+    if not use:
+        return {"error": "no labelled rows"}
+    X = np.array([[r["features"][c] for c in cols] for r in use], dtype=np.float64)
+    clf = bundle["clf"]
+    p = clf.predict_proba(X)[:, list(clf.classes_).index(1)]
+    y = np.array([r["feasible"] for r in use], dtype=int)
+    src = np.array([r["source"] for r in use])
+    out = {"n_rows": len(y), "n_objects": len({r["group"] for r in use}),
+           "feasibility_all_rows": _cls_metrics(y, p, thr),
+           "feasibility_physical_rows": _cls_metrics(y[src == "physical"], p[src == "physical"], thr),
+           "selection": selection_eval(use, p, thr)}
+    return out

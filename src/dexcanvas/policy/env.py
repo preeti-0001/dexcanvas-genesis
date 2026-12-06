@@ -31,7 +31,8 @@ def _np(x) -> np.ndarray:
 class PickDropEnv:
     def __init__(self, plan: Plan, hand_urdf: Path, object_mesh: Path, config: FingerConfig,
                  pp: PhysicalParams, obj_desc: np.ndarray, n_envs: int = 64, stride: int = 10,
-                 cpu: bool = False, show_viewer: bool = False, work_dir: Path | None = None):
+                 cpu: bool = False, show_viewer: bool = False, work_dir: Path | None = None,
+                 rand_pos_m: float = 0.01, seed: int = 0):
         import genesis as gs
         import trimesh
 
@@ -41,6 +42,7 @@ class PickDropEnv:
         self.mask5 = config.mask()
         self.kept = S.kept_idx(config)
         self.need = min(2, len(config))
+        self.rand_pos_m, self.rng = rand_pos_m, np.random.default_rng(seed)
 
         if not getattr(gs, "_dexcanvas_inited", False):
             gs.init(backend=gs.cpu if cpu else gs.gpu, logging_level="warning")
@@ -78,6 +80,8 @@ class PickDropEnv:
         self.hand.set_dofs_kv(kv, self.dofs)
         lo, hi = self._limits()
         self.lo, self.hi = lo, hi
+        self.kp, self.kv = kp, kv
+        self.finger_cols = np.array([i for i, k in enumerate(self.kept) if S.DOF_FINGER[k] >= 0])
         self.link_names = {l.idx: l.name for l in self.hand.links}
         self._warned_contacts = False
         self.reset()
@@ -122,36 +126,51 @@ class PickDropEnv:
         self.scene.reset()
         q0 = self.ep.q0[self.kept]
         self._batched_set_hand(np.tile(q0, (self.n, 1)))
-        self.obj.set_pos(np.tile(self.plan.object_init_pos, (self.n, 1)).astype(np.float32))
+        self.offset = np.zeros((self.n, 3))
+        self.offset[:, :2] = self.rng.uniform(-1, 1, (self.n, 2)) * self.rand_pos_m   # start jitter
+        self.obj.set_pos((self.plan.object_init_pos + self.offset).astype(np.float32))
         self.obj.set_quat(np.tile(self._oquat0, (self.n, 1)).astype(np.float32))
         self.target = np.tile(q0, (self.n, 1))
         self.t = 0
         self.max_z = np.full(self.n, -np.inf)
         self.ever_lost = np.zeros(self.n, bool)
         self.contact_steps = np.zeros(self.n)
+        self.effort = np.zeros(self.n)           # finger actuator work proxy, J
+        self.act_delta = np.zeros(self.n)        # sum of |a_t - a_{t-1}| over kept DoFs (jerk proxy)
+        self._prev_a = np.zeros((self.n, len(self.kept)))
+        self._prev_q = np.tile(q0, (self.n, 1))
         return self._obs()
 
     def _obs(self) -> np.ndarray:
         q, pos, quat = self._batched_state()
         self._last = (q, pos, quat)
-        ref = np.tile(self.ep.ref_obj[min(self.t + 1, self.ep.horizon)], (self.n, 1))
+        ref = self.ep.ref_obj[min(self.t + 1, self.ep.horizon)] + self.offset
         return S.build_obs(S.pad(q, self.kept), S.pad(self.target, self.kept), pos, quat, ref,
                            self.mask5, np.full(self.n, self.t / self.ep.horizon), self.desc)
 
     def step(self, action: np.ndarray):
         """action [N,28] in [-1,1]; entries for removed DoFs are ignored."""
-        a = np.clip(action, -1, 1)[:, self.kept] * S.SCALE[self.kept]
-        self.target = np.clip(self.target + a, self.lo, self.hi)
+        a_n = np.clip(action, -1, 1)[:, self.kept]
+        self.target = np.clip(self.target + a_n * S.SCALE[self.kept], self.lo, self.hi)
+        self.act_delta += np.abs(a_n - self._prev_a).sum(1)
+        self._prev_a = a_n
         self.hand.control_dofs_position(self.target.astype(np.float32), self.dofs)
         for _ in range(self.ep.stride):
             self.scene.step()
         self.t += 1
+        q_now = _np(self.hand.get_dofs_position(self.dofs)).reshape(self.n, -1)
+        dt = self.pp.dt * self.ep.stride
+        dq = (q_now - self._prev_q) / dt                       # PD torque proxy: kp (target-q) - kv dq
+        tau = self.kp * (self.target - q_now) - self.kv * dq
+        fc = self.finger_cols
+        self.effort += np.abs(tau[:, fc] * dq[:, fc]).sum(1) * dt   # mechanical work of the fingers
+        self._prev_q = q_now
 
         obs = self._obs()
         _, pos, _ = self._last
         touch = self._touching()
         touch_ok = np.where(touch < 0, self.need, touch)          # query unavailable -> neutral
-        ref = np.tile(self.ep.ref_obj[min(self.t, self.ep.horizon)], (self.n, 1))
+        ref = self.ep.ref_obj[min(self.t, self.ep.horizon)] + self.offset
         reward, lost = S.step_reward(pos, ref, touch_ok, self.need)
         self.max_z = np.maximum(self.max_z, pos[:, 2])
         self.ever_lost |= lost
@@ -159,8 +178,15 @@ class PickDropEnv:
         done = self.t >= self.ep.horizon
         info = {}
         if done:
-            info["success"] = S.episode_success(self.max_z, pos, self.ever_lost,
-                                                self.contact_steps / self.ep.horizon, self.plan, self.pp)
+            cf = self.contact_steps / self.ep.horizon
+            info["success"] = S.episode_success(self.max_z, pos, self.ever_lost, cf, self.plan, self.pp,
+                                                self.offset)
+            _, _, quat = self._last
+            info["pose_err_m"] = np.linalg.norm(pos - self.plan.target_pos - self.offset, axis=1)
+            info["rot_err_rad"] = S.quat_angle(quat, np.tile(self._oquat0, (self.n, 1)))
+            info["contact_frac"] = cf
+            info["effort_j"] = self.effort
+            info["act_jerk"] = self.act_delta / self.ep.horizon
         return obs, reward, done, info
 
 
@@ -183,5 +209,5 @@ class MultiEnv:
             outs.append(e.step(action[i:i + e.n])); i += e.n
         obs = np.concatenate([o[0] for o in outs]); rew = np.concatenate([o[1] for o in outs])
         done = outs[0][2]
-        info = {"success": np.concatenate([o[3]["success"] for o in outs])} if done else {}
+        info = {k: np.concatenate([o[3][k] for o in outs]) for k in outs[0][3]} if done else {}
         return obs, rew, done, info

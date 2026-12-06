@@ -7,6 +7,7 @@
   grasp    minimum-finger analysis (importance -> geometry -> Genesis pick-and-drop)
   ml       build | train | predict : learned finger-subset selector (scikit-learn / XGBoost)
   policy   train | eval : finger-conditioned BC + PPO manipulation policy (needs torch)
+  experiment  the five MinFinger experiments (importance, ML, feasibility, policy, efficiency)
   official run the dataset authors' Rerun player on the same selectively-fetched files
   clean    delete the temp cache
 """
@@ -184,12 +185,13 @@ def cmd_ml(s: Settings, a) -> int:
             print(f"saved {a.out}")
         return 0
 
+    from .ml.dataset import needs_demo
     from .ml.infer import format_prediction, load_bundle, predict       # predict
     _, _, loader, assets = _services(s)
     t = loader.load(a.trajectory_id)
     bundle = load_bundle(Path(a.model))
     pred = predict(bundle, _obj_points(assets, t), action_label=t.action_label,
-                   trajectory=t if bundle["feature_set"] == "contact" else None)
+                   trajectory=t if needs_demo(bundle["feature_set"]) else None)
     print(format_prediction(pred))
     return 0
 
@@ -207,10 +209,11 @@ def cmd_policy(s: Settings, a) -> int:
     if a.fingers:
         configs = [FingerConfig.parse(f) for f in a.fingers]
     else:                                                    # take the selector's output
+        from .ml.dataset import needs_demo
         from .ml.infer import load_bundle, predict
         bundle = load_bundle(Path(a.model))
         pred = predict(bundle, _obj_points(assets, t), action_label=t.action_label,
-                       trajectory=t if bundle["feature_set"] == "contact" else None)
+                       trajectory=t if needs_demo(bundle["feature_set"]) else None)
         configs = [pred.config]
         print(f"selector chose {pred.config} (P={pred.probability:.2f}{', FALLBACK' if pred.fallback else ''})")
 
@@ -228,6 +231,60 @@ def cmd_policy(s: Settings, a) -> int:
         rep = {"success_rate": PT.evaluate_saved(env, Path(a.policy), a.device)}
     print(json.dumps(rep, indent=2, default=str))
     return 1 if "error" in rep else 0
+
+
+def cmd_experiment(s: Settings, a) -> int:
+    """Run one of the five MinFinger experiments; results go to <out>/exp<N>_*/ ."""
+    from .experiments import common as EC
+    from .experiments import sources as ES
+    from .grasp.geometry_eval import GeoThresholds
+    from .grasp.physical import PhysicalParams
+
+    pp, thr = PhysicalParams(), GeoThresholds()
+    root = Path(a.out)
+    ids = ES.read_ids(a.ids, a.ids_file)
+    vocab = a.action_vocab.split(",") if a.action_vocab else []
+    _, _, loader, assets = _services(s)
+    need_physics = a.exp in (3, 4) or (a.exp == 2 and not a.geometry_only)
+    src = ES.DexCanvasSource(loader, assets, s.cache_dir / "grasp_work", pp, physics=need_physics and a.exp != 4,
+                             cpu=a.cpu)
+    items = list(src.items(ids))
+    print(f"{len(items)} trajectories, {len({i.group for i in items})} object categories")
+
+    if a.exp == 1:
+        from .experiments import exp1_importance as E
+        res = E.run(items, EC.Out(root / "exp1_importance", vars(a)), thr, a.seed)
+    elif a.exp == 2:
+        from .experiments import exp2_ml as E
+        from .experiments.external import NpzSource
+        ext = {n: list(NpzSource(Path(p), n).items()) for n, p in (x.split("=", 1) for x in a.external or [])}
+        res = E.run(items, EC.Out(root / "exp2_ml", vars(a)), ext, thr, pp, vocab, a.physical_budget,
+                    tuple(a.backend), None, a.test_frac, a.splits, a.seed)
+    elif a.exp == 3:
+        from .experiments import exp3_feasibility as E
+        res = E.run(items, EC.Out(root / "exp3_feasibility", vars(a)), thr, pp, a.audit_frac, a.physical_budget, a.seed)
+    elif a.exp == 4:
+        from .experiments import exp4_policy as E
+        from .interface import FingerConfig
+        from .ml.features import object_features
+        from .policy import spec as PS
+        from .policy import train as PT
+        it = items[0]
+        arms = {n: FingerConfig.parse(f) for n, f in (x.split("=", 1) for x in a.arm)}
+        desc = PS.descriptor(object_features(it.points))
+        plan = build_plan(it.traj, pp)
+        cfg = E.TrainCfg(n_envs=a.n_envs, n_demo_episodes=a.demos, ppo_iters=a.ppo_iters,
+                         seeds=tuple(range(a.seeds)), device=a.device, margin=a.margin)
+
+        def factory(conf):
+            return PT.build_env(plan, it.urdf, it.mesh, [conf], pp, desc, a.n_envs, a.cpu)
+        res = E.run(factory, arms, EC.Out(root / "exp4_policy", vars(a)), cfg, reference=a.reference)
+    else:
+        import json
+        from .experiments import exp5_efficiency as E
+        res = E.run(json.loads(Path(a.exp4_summary).read_text()), EC.Out(root / "exp5_efficiency", vars(a)), a.margin)
+    print(json.dumps(res, indent=2, default=str)[:4000])
+    return 0
 
 
 def cmd_official(s: Settings, a) -> int:
@@ -313,7 +370,7 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--action-vocab", help="comma list of action labels, e.g. pinch,power")
     tr = ms.add_parser("train", help="grouped CV report + fit")
     tr.add_argument("--data", required=True); tr.add_argument("--out", default="finger_selector.joblib")
-    tr.add_argument("--feature-set", choices=["base", "contact"], default="base")
+    tr.add_argument("--feature-set", choices=["base", "contact", "contact_only", "base_no_task", "base_no_object", "subset_only", "contact_no_loc"], default="base")
     tr.add_argument("--backend", choices=["rf", "xgb"], default="rf")
     tr.add_argument("--action-vocab")
     pr = ms.add_parser("predict"); pr.add_argument("trajectory_id"); pr.add_argument("--model", required=True)
@@ -335,6 +392,25 @@ def main(argv: list[str] | None = None) -> int:
         else:
             q.add_argument("--policy", required=True)
     sp.set_defaults(fn=cmd_policy)
+
+    sp = sub.add_parser("experiment", help="run MinFinger experiment 1-5")
+    sp.add_argument("exp", type=int, choices=[1, 2, 3, 4, 5])
+    sp.add_argument("ids", nargs="*"); sp.add_argument("--ids-file")
+    sp.add_argument("--out", default="results"); sp.add_argument("--seed", type=int, default=0)
+    sp.add_argument("--cpu", action="store_true")
+    sp.add_argument("--action-vocab"); sp.add_argument("--physical-budget", type=int, default=8)
+    sp.add_argument("--geometry-only", action="store_true", help="exp 2: label by geometry only")
+    sp.add_argument("--backend", nargs="+", default=["rf"]); sp.add_argument("--test-frac", type=float, default=0.25)
+    sp.add_argument("--splits", type=int, default=5)
+    sp.add_argument("--external", nargs="*", help="NAME=FOLDER of adapted .npz sequences (see experiments/external.py)")
+    sp.add_argument("--audit-frac", type=float, default=0.25, help="exp 3: share of geometry-failing subsets run in physics")
+    sp.add_argument("--arm", action="append", default=[], help="exp 4: NAME=fingers, e.g. full=thumb+index+middle+ring+pinky")
+    sp.add_argument("--reference", default="full"); sp.add_argument("--seeds", type=int, default=3)
+    sp.add_argument("--n-envs", type=int, default=32); sp.add_argument("--demos", type=int, default=32)
+    sp.add_argument("--ppo-iters", type=int, default=100); sp.add_argument("--device", default="cpu")
+    sp.add_argument("--margin", type=float, default=0.10)
+    sp.add_argument("--exp4-summary", help="exp 5: path to exp4_policy/summary.json")
+    sp.set_defaults(fn=cmd_experiment)
 
     sp = sub.add_parser("official")
     sp.add_argument("trajectory_id")

@@ -19,8 +19,10 @@ def _torch():
     return torch
 
 
-def make_actor_critic(hidden: int = 256):
+def make_actor_critic(hidden: int = 256, seed: int | None = None):
     torch = _torch()
+    if seed is not None:
+        torch.manual_seed(seed)
     nn = torch.nn
 
     class ActorCritic(nn.Module):
@@ -66,7 +68,8 @@ def make_actor_critic(hidden: int = 256):
 
 
 # ---------------------------------------------------------------------------------------------
-def collect_expert(env, config, noise: float, rng: np.random.Generator, rounds: int):
+def collect_expert(env, config, noise: float, rng: np.random.Generator, rounds: int,
+                   max_episodes: int | None = None):
     """Roll the scripted plan (as actions) with Gaussian action noise; keep ONLY successful
     episodes. Observations are the ones the learner will see, so noise-induced recoveries
     are not available (plain BC; DAgger would relabel) -- documented limitation."""
@@ -82,11 +85,16 @@ def collect_expert(env, config, noise: float, rng: np.random.Generator, rounds: 
             a *= S.act_mask_from_finger_mask(config.mask())
             o_ep.append(obs); a_ep.append(np.clip(a, -1, 1))
             obs, _, done, info = env.step(a)
-        ok = info["success"]
-        tot += len(ok); kept_eps += int(ok.sum())
+        ok = np.asarray(info["success"], bool)
+        tot += len(ok)
+        if max_episodes is not None:                                  # matched demo budget across arms
+            ok = ok & (np.cumsum(ok) + kept_eps <= max_episodes)
+        kept_eps += int(ok.sum())
         if ok.any():
             O.append(np.stack(o_ep, 1)[ok].reshape(-1, S.OBS_DIM))      # [n_ok*H, obs]
             A.append(np.stack(a_ep, 1)[ok].reshape(-1, S.N_DOF))
+        if max_episodes is not None and kept_eps >= max_episodes:
+            break
     if not O:
         return None, None, 0.0
     return np.concatenate(O), np.concatenate(A), kept_eps / max(tot, 1)
@@ -153,24 +161,36 @@ def ppo(model, env, iters: int = 100, epochs: int = 5, minibatch: int = 4096, cl
                 opt.zero_grad(); loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step()
         succ = float(np.mean(info["success"]))
-        hist.append({"iter": it, "mean_reward": float(rew.sum(0).mean()), "success": succ})
+        extra = {k: float(np.mean(v)) for k, v in info.items() if k != "success"}
+        hist.append({"iter": it, "env_steps": (it + 1) * env.n * env.ep.horizon,
+                     "mean_reward": float(rew.sum(0).mean()), "success": succ, **extra})
         log(f"[ppo] it {it:4d}  return {hist[-1]['mean_reward']:7.2f}  success {succ:.2f}")
     return hist
 
 
-def evaluate(model, env, device: str = "cpu", episodes: int = 1) -> float:
-    """Deterministic success rate over ``episodes`` batched rollouts."""
+def evaluate_full(model, env, device: str = "cpu", episodes: int = 1) -> dict:
+    """Deterministic policy over ``episodes`` batched rollouts (start positions are jittered, so
+    environments differ). Returns means plus the per-episode success vector."""
     torch = _torch()
     model.to(device).eval()
-    ok = []
+    acc: dict[str, list] = {}
     with torch.no_grad():
         for _ in range(episodes):
             obs = env.reset()
             for _ in range(env.ep.horizon):
                 a = model.mean(torch.as_tensor(obs, device=device)).cpu().numpy()
                 obs, _, done, info = env.step(a)
-            ok.append(info["success"])
-    return float(np.mean(np.concatenate(ok)))
+            for k, v in info.items():
+                acc.setdefault(k, []).append(np.asarray(v, dtype=float))
+    cat = {k: np.concatenate(v) for k, v in acc.items()}
+    out = {k: float(np.mean(v)) for k, v in cat.items()}
+    out["n_episodes"] = int(len(cat["success"]))
+    out["success_vector"] = cat["success"].tolist()
+    return out
+
+
+def evaluate(model, env, device: str = "cpu", episodes: int = 1) -> float:
+    return evaluate_full(model, env, device, episodes)["success"]
 
 
 def save_policy(model, path: Path, meta: dict) -> None:

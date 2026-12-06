@@ -112,13 +112,22 @@ def step_reward(obj_pos: np.ndarray, ref_pos: np.ndarray, n_touch: np.ndarray, n
 
 
 def episode_success(max_z: np.ndarray, final_pos: np.ndarray, ever_lost: np.ndarray,
-                    contact_frac: np.ndarray, plan: Plan, pp: PhysicalParams) -> np.ndarray:
-    """Same pass/fail logic as the scripted physical test, per environment."""
+                    contact_frac: np.ndarray, plan: Plan, pp: PhysicalParams,
+                    offset: np.ndarray | None = None) -> np.ndarray:
+    """Same pass/fail logic as the scripted physical test, per environment. ``offset`` [N,3] is
+    the per-environment start-position jitter; the place target moves with it."""
+    off = np.zeros((len(final_pos), 3)) if offset is None else offset
     z0 = plan.object_init_pos[2]
     lifted = (max_z - z0) >= pp.lift_fraction * pp.lift_m
-    err = np.linalg.norm((final_pos - plan.target_pos)[:, :2], axis=1)
-    placed = (err <= pp.place_tol_m) & (np.abs(final_pos[:, 2] - z0) <= pp.place_tol_m)
+    err = np.linalg.norm((final_pos - plan.target_pos - off)[:, :2], axis=1)
+    placed = (err <= pp.place_tol_m) & (np.abs(final_pos[:, 2] - z0 - off[:, 2]) <= pp.place_tol_m)
     return lifted & placed & ~ever_lost & (contact_frac >= pp.min_contact_fraction)
+
+
+def quat_angle(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
+    """Smallest rotation angle (rad) between unit quaternions (wxyz), batched."""
+    d = np.abs(np.sum(q1 * q2, axis=-1)) / (np.linalg.norm(q1, axis=-1) * np.linalg.norm(q2, axis=-1) + 1e-12)
+    return 2.0 * np.arccos(np.clip(d, -1.0, 1.0))
 
 
 def gae(rewards: np.ndarray, values: np.ndarray, last_value: np.ndarray, gamma: float = 0.99,

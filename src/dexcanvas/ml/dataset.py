@@ -96,7 +96,8 @@ def min_count_label(records: list[SubsetRecord]) -> int | None:
 def trajectory_rows(t: Trajectory, records: list[SubsetRecord], imp: FingerImportance,
                     obj_points: np.ndarray, task: dict[str, float]) -> list[dict]:
     """One row per subset; ``features`` holds every column of both feature sets."""
-    shared = {**F.object_features(obj_points), **task, **F.contact_features(t, imp)}
+    shared = {**F.object_features(obj_points), **task, **F.contact_features(t, imp),
+              **F.contact_location_features(t, obj_points)}
     shares = F.force_shares(t)
     mc = min_count_label(records)
     rows = []
@@ -133,13 +134,30 @@ def load_rows(path: Path) -> list[dict]:
         return [json.loads(line) for line in fh if line.strip()]
 
 
+# Column groups. 'base' is the deployable set; the others exist for ablations (experiment 2).
+_SUBSET = ("s_has_", "s_n")
+FEATURE_GROUPS: dict[str, tuple[str, ...]] = {
+    "base": ("o_", "k_") + _SUBSET,
+    "base_no_task": ("o_",) + _SUBSET,
+    "base_no_object": ("k_",) + _SUBSET,
+    "subset_only": _SUBSET,
+    "contact": ("o_", "k_", "c_", "s_"),                       # everything
+    "contact_only": ("c_", "s_"),                              # no object geometry / task
+    "contact_no_loc": ("o_", "k_", "c_area", "c_unique", "c_persist", "c_overlap", "c_force",
+                       "c_n_", "c_contact", "c_peak", "c_mean", "s_"),
+}
+
+
+def needs_demo(feature_set: str) -> bool:
+    """True if the feature set uses contact data, i.e. needs a demonstration at inference."""
+    return any(p in ("c_", "s_") or p.startswith("c_") for p in FEATURE_GROUPS[feature_set])
+
+
 def feature_columns(rows: list[dict], feature_set: str) -> list[str]:
-    cols = sorted(rows[0]["features"])
-    if feature_set == "base":
-        cols = [c for c in cols if F.is_base_column(c)]
-    elif feature_set != "contact":
-        raise ValueError("feature_set must be 'base' or 'contact'")
-    return cols
+    if feature_set not in FEATURE_GROUPS:
+        raise ValueError(f"feature_set must be one of {sorted(FEATURE_GROUPS)}")
+    pre = FEATURE_GROUPS[feature_set]
+    return [c for c in sorted(rows[0]["features"]) if c.startswith(pre)]
 
 
 def subset_matrix(rows: list[dict], cols: list[str], labelled_only: bool = True):
@@ -160,9 +178,7 @@ def trajectory_matrix(rows: list[dict], feature_set: str):
         if r["min_count"] is not None and r["traj"] not in seen:
             seen[r["traj"]] = r
     use = list(seen.values())
-    cols = sorted(c for c in rows[0]["features"] if c.startswith(TRAJ_LEVEL_PREFIX))
-    if feature_set == "base":
-        cols = [c for c in cols if F.is_base_column(c)]
+    cols = [c for c in feature_columns(rows, feature_set) if c.startswith(TRAJ_LEVEL_PREFIX)]
     X = np.array([[r["features"][c] for c in cols] for r in use], dtype=np.float64)
     y = np.array([r["min_count"] for r in use], dtype=float)
     return X, y, np.array([r["group"] for r in use]), cols, use

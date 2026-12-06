@@ -250,3 +250,64 @@ dexcanvas policy eval  traj_00000099 --fingers thumb+index --policy policy.pt
   `policy train` stops with an error instead of training on nothing. Plain BC (no DAgger) and
   PD gains / reward weights / thresholds are untuned defaults.
 - The policy is trained for one object at a time (object descriptor is only a weak hint).
+
+## 10. The five experiments (`dexcanvas experiment N`)
+
+Code: `src/dexcanvas/experiments/`. Each experiment writes `results/exp<N>_*/` with CSV tables,
+`summary.json`, PNG figures and `manifest.json` (parameters, seeds, library versions).
+
+| # | Question | Command (sketch) | Needs |
+|---|---|---|---|
+| 1 | Which fingers are redundant, and does the importance score actually predict removability? | `dexcanvas experiment 1 --ids-file ids.txt` | DexCanvas data |
+| 2 | Can ML predict the minimum subset? Seen vs unseen objects, feature ablations, external data | `dexcanvas experiment 2 --ids-file ids.txt --action-vocab a,b,c --external arctic=DIR hrdex=DIR` | + Genesis for physical labels (or `--geometry-only`) |
+| 3 | Does geometric feasibility agree with Genesis pick-and-drop? | `dexcanvas experiment 3 --ids-file ids.txt --audit-frac 0.25` | Genesis |
+| 4 | Full-finger vs reduced-finger policy (BC then PPO), matched conditions, several seeds | `dexcanvas experiment 4 ID --arm full=thumb+index+middle+ring+pinky --arm reduced=thumb+index --seeds 5` | Genesis + torch, GPU |
+| 5 | Is the reduced hand cheaper at comparable success? | `dexcanvas experiment 5 --exp4-summary results/exp4_policy/summary.json` | output of 4 |
+
+Design choices that matter for the claims you can make:
+
+- **Experiment 1** also tests the importance score itself: remove the lowest-importance, the
+  highest-importance and a random finger, and compare how often the geometry still passes.
+  If "lowest" is not above the other two, the score is not finding redundancy.
+- **Experiment 2** reports AUC/balanced accuracy (most subsets are infeasible), "seen objects"
+  (GroupKFold by trajectory) next to "unseen objects" (by category) so leakage is visible,
+  ablations (`base`, `base_no_task`, `base_no_object`, `subset_only`, `contact`, `contact_only`,
+  `contact_no_loc`) and two trivial baselines (always thumb+index, always five fingers).
+  Contact locations are in each object's PCA frame (rotation/sign invariant).
+- **Experiment 3** runs physics on every geometry-passing subset AND on a random audit sample of
+  geometry-failing subsets, so the geometry stage's false-negative rate is measured. Trajectories
+  whose all-finger control fails are excluded from physical conclusions.
+- **Experiment 4** matches everything between arms: seeds, object, the demonstration, the number
+  of successful BC episodes, network, epochs, PPO iterations, reward, start-position jitter
+  (+-1 cm, so evaluation is not one repeated episode). Reported with bootstrap intervals over
+  seeds and paired (by seed) differences; "comparable" means a non-inferiority test with an
+  explicit margin (default 10 points of success), not similar-looking means. Use >= 5 seeds;
+  with 3 the interval is very wide and will usually fail to show non-inferiority.
+- **Experiment 5** adds the static cost (actuated finger DoF, active DoF) to the measured
+  finger actuator work, action jerk, steps to threshold and training time. The policy network is
+  the same size for every arm, so parameter count is not a saving.
+
+### External datasets (ARCTIC, HRDexDB)
+
+`experiments/external.py` converts hand keypoints + object poses into the pipeline's
+`Trajectory` using **proximity contacts** (fingertip/joint within 1 cm of the posed object).
+Read its docstring before using it:
+
+- these datasets have no contact forces, so force-based geometry metrics and `c_force_*`
+  features become proxies with a different meaning than on DexCanvas; expect a domain gap, and
+  treat the `base` model as the fair comparison;
+- external labels are geometry-only (no robot rollout exists for those grasps);
+- ARCTIC shows bimanual articulated objects, not rigid pick-and-drop; use rigid, right-hand,
+  lift-like segments only. For HRDexDB I confirmed (arXiv 2604.14944) that it is MANO-based
+  human grasping over 100 objects, but not its file layout;
+- no converter is shipped. You supply `.npz` files in the documented contract with explicit
+  keypoint names (the order is never guessed, because a wrong order swaps fingers silently).
+
+### What has and has not been run
+
+Run here (synthetic data only, plumbing): aggregation, statistics, file writing, the adapter,
+the 63-test suite. **Not run anywhere yet:** every experiment on real DexCanvas, ARCTIC or
+HRDexDB; every Genesis call; every torch call. No result in this repository is a finding.
+Plan for compute: experiment 4 trains `arms x seeds` policies (each BC + PPO + evaluation);
+start with 1 object, 2 arms, 2 seeds and few PPO iterations to find the API problems in
+`policy/env.py` before launching the full run.
