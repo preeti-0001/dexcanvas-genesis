@@ -4,3 +4,4 @@
 *.pyc
 *.cpython-312.pyc
 rows.jsonl
+*.egg_info
