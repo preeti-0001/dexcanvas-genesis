@@ -4,6 +4,9 @@
   info     load one trajectory, print a summary and run data-level checks
   browse   list trajectories in a shard (cheap column read) to pick demos
   replay   replay a trajectory in Genesis (viewer or offscreen mp4)
+  grasp    minimum-finger analysis (importance -> geometry -> Genesis pick-and-drop)
+  ml       build | train | predict : learned finger-subset selector (scikit-learn / XGBoost)
+  policy   train | eval : finger-conditioned BC + PPO manipulation policy (needs torch)
   official run the dataset authors' Rerun player on the same selectively-fetched files
   clean    delete the temp cache
 """
@@ -136,6 +139,96 @@ def cmd_grasp(s: Settings, a) -> int:
     return 0
 
 
+def _obj_points(assets, t, n=2048):
+    from .ml.features import sample_surface_points
+    return sample_surface_points(assets.object_mesh(t.object_category, max_faces=20_000), n)
+
+
+def cmd_ml(s: Settings, a) -> int:
+    from .ml import dataset as D
+    from .ml import train as T
+
+    if a.ml_cmd == "build":
+        from .grasp.geometry_eval import GeoThresholds
+        from .grasp.physical import PhysicalParams, build_plan, run_in_genesis
+
+        _, _, loader, assets = _services(s)
+        pp, thr, out = PhysicalParams(), GeoThresholds(), Path(a.out)
+        vocab = a.action_vocab.split(",") if a.action_vocab else []
+        for tid in a.trajectory_ids:
+            t = loader.load(tid)
+            runner = None
+            if not a.geometry_only:
+                shape, _ = assets.match_hand_shape(t.mano_shape)
+                urdf, plan = assets.hand_urdf(shape), build_plan(t, pp)
+                mesh = assets.object_mesh(t.object_category, max_faces=20_000)
+                work = s.cache_dir / "grasp_work"
+
+                def runner(fingers, removed, t=t, plan=plan, urdf=urdf, mesh=mesh):
+                    return run_in_genesis(t, plan, urdf, mesh, fingers, removed, work, pp, cpu=a.cpu)
+            rows = D.build_trajectory_dataset(t, runner, _obj_points(assets, t), pp, thr, vocab,
+                                              physical_budget=a.physical_budget)
+            D.save_rows(rows, out)
+            n_ok = sum(r["feasible"] == 1 for r in rows)
+            print(f"{tid}: {len(rows)} subsets, {n_ok} feasible -> {out}")
+        return 0
+
+    if a.ml_cmd == "train":
+        rows = D.load_rows(Path(a.data))
+        vocab = a.action_vocab.split(",") if a.action_vocab else []   # must equal the one used in `ml build`
+        rep = T.cross_validate(rows, a.feature_set, a.backend)
+        print(json.dumps(rep, indent=2, default=str))
+        if "error" not in rep:
+            T.fit_and_save(rows, Path(a.out), a.feature_set, a.backend, vocab, metrics=rep)
+            print(f"saved {a.out}")
+        return 0
+
+    from .ml.infer import format_prediction, load_bundle, predict       # predict
+    _, _, loader, assets = _services(s)
+    t = loader.load(a.trajectory_id)
+    bundle = load_bundle(Path(a.model))
+    pred = predict(bundle, _obj_points(assets, t), action_label=t.action_label,
+                   trajectory=t if bundle["feature_set"] == "contact" else None)
+    print(format_prediction(pred))
+    return 0
+
+
+def cmd_policy(s: Settings, a) -> int:
+    from .grasp.physical import PhysicalParams, build_plan
+    from .interface import FingerConfig
+    from .policy import spec as PS
+    from .policy import train as PT
+
+    _, _, loader, assets = _services(s)
+    t = loader.load(a.trajectory_id)
+    pp = PhysicalParams()
+
+    if a.fingers:
+        configs = [FingerConfig.parse(f) for f in a.fingers]
+    else:                                                    # take the selector's output
+        from .ml.infer import load_bundle, predict
+        bundle = load_bundle(Path(a.model))
+        pred = predict(bundle, _obj_points(assets, t), action_label=t.action_label,
+                       trajectory=t if bundle["feature_set"] == "contact" else None)
+        configs = [pred.config]
+        print(f"selector chose {pred.config} (P={pred.probability:.2f}{', FALLBACK' if pred.fallback else ''})")
+
+    from .ml.features import object_features                # descriptor only; the policy never sees ml/
+    mesh = assets.object_mesh(t.object_category, max_faces=20_000)
+    desc = PS.descriptor(object_features(_obj_points(assets, t)))
+    shape, _ = assets.match_hand_shape(t.mano_shape)
+    plan = build_plan(t, pp)
+    env = PT.build_env(plan, assets.hand_urdf(shape), mesh, configs, pp, desc, a.n_envs, a.cpu, a.viewer)
+
+    if a.policy_cmd == "train":
+        rep = PT.train(env, configs, Path(a.out), a.bc_noise, a.bc_rounds, a.bc_epochs, a.ppo_iters,
+                       device=a.device)
+    else:
+        rep = {"success_rate": PT.evaluate_saved(env, Path(a.policy), a.device)}
+    print(json.dumps(rep, indent=2, default=str))
+    return 1 if "error" in rep else 0
+
+
 def cmd_official(s: Settings, a) -> int:
     from .official import prepare_and_run
 
@@ -209,6 +302,38 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--min-torque-balance", type=float, default=0.5)
     sp.add_argument("--min-persistence", type=float, default=0.8)
     sp.set_defaults(fn=cmd_grasp)
+
+    sp = sub.add_parser("ml", help="learned finger-subset selector")
+    ms = sp.add_subparsers(dest="ml_cmd", required=True)
+    b = ms.add_parser("build", help="label all 31 finger subsets of trajectories -> JSONL")
+    b.add_argument("trajectory_ids", nargs="+"); b.add_argument("--out", default="ml_rows.jsonl")
+    b.add_argument("--geometry-only", action="store_true"); b.add_argument("--cpu", action="store_true")
+    b.add_argument("--physical-budget", type=int, default=8)
+    b.add_argument("--action-vocab", help="comma list of action labels, e.g. pinch,power")
+    tr = ms.add_parser("train", help="grouped CV report + fit")
+    tr.add_argument("--data", required=True); tr.add_argument("--out", default="finger_selector.joblib")
+    tr.add_argument("--feature-set", choices=["base", "contact"], default="base")
+    tr.add_argument("--backend", choices=["rf", "xgb"], default="rf")
+    tr.add_argument("--action-vocab")
+    pr = ms.add_parser("predict"); pr.add_argument("trajectory_id"); pr.add_argument("--model", required=True)
+    sp.set_defaults(fn=cmd_ml)
+
+    sp = sub.add_parser("policy", help="finger-conditioned BC + PPO policy")
+    ps = sp.add_subparsers(dest="policy_cmd", required=True)
+    for name in ("train", "eval"):
+        q = ps.add_parser(name); q.add_argument("trajectory_id")
+        q.add_argument("--fingers", action="append", help="e.g. thumb+index (repeat for several); "
+                       "omit to use the ML selector via --model")
+        q.add_argument("--model", help="finger_selector.joblib (used when --fingers is omitted)")
+        q.add_argument("--n-envs", type=int, default=32); q.add_argument("--cpu", action="store_true")
+        q.add_argument("--viewer", action="store_true"); q.add_argument("--device", default="cpu")
+        if name == "train":
+            q.add_argument("--out", default="policy.pt"); q.add_argument("--bc-noise", type=float, default=0.3)
+            q.add_argument("--bc-rounds", type=int, default=4); q.add_argument("--bc-epochs", type=int, default=200)
+            q.add_argument("--ppo-iters", type=int, default=100)
+        else:
+            q.add_argument("--policy", required=True)
+    sp.set_defaults(fn=cmd_policy)
 
     sp = sub.add_parser("official")
     sp.add_argument("trajectory_id")

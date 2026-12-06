@@ -79,7 +79,7 @@ class GenesisReplayer:
         self.scene = gs.Scene(
             sim_options=gs.options.SimOptions(dt=1.0 / 60.0, gravity=(0.0, 0.0, 0.0)),
             viewer_options=gs.options.ViewerOptions(
-                camera_pos=cam_pos, camera_lookat=cam_look, camera_fov=40, max_FPS=60),
+                camera_pos=cam_pos, camera_lookat=cam_look, camera_fov=40, refresh_rate=60),
             vis_options=gs.options.VisOptions(show_world_frame=True, world_frame_size=0.1),
             show_viewer=self.opts.show_viewer and self.opts.record is None,
         )
