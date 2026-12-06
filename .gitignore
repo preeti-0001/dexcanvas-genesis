@@ -1,5 +1,5 @@
 /.pytest_cache
 /.venvs
-*/*/pycache/*
+*/*/__pycache__
 *.pyc
-*.*.pyc
+*.cpython-312.pyc

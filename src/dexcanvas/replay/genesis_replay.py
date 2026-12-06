@@ -85,11 +85,11 @@ class GenesisReplayer:
         )
 
         self.hand = self.scene.add_entity(_morph(
-            gs.morphs.URDF, file=str(self.hand_urdf), fixed=True, collision=False,
-            surface=gs.surfaces.Default(color=self.opts.hand_color)))
+            gs.morphs.URDF, file=str(self.hand_urdf), fixed=True, collision=False),
+            surface=gs.surfaces.Default(color=self.opts.hand_color))
         self.obj = self.scene.add_entity(_morph(
-            gs.morphs.Mesh, file=str(self.object_mesh), collision=False,
-            surface=gs.surfaces.Default(color=self.opts.object_color)))
+            gs.morphs.Mesh, file=str(self.object_mesh), collision=False),
+            surface=gs.surfaces.Default(color=self.opts.object_color))
 
         self.cam = None
         if self.opts.record is not None:

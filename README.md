@@ -181,3 +181,72 @@ Limits to keep in mind:
   scoring, URDF edit and selection logic; the first Genesis run is the real test.
 - The pick-and-drop moves the wrist rigidly from the grasp pose. It does not re-plan the grasp,
   so a small gains problem can look like a grasp failure; compare against the control run.
+
+## 9. ML finger selector + finger-conditioned manipulation policy
+
+Two **separate** models. The only thing they share is `dexcanvas.interface.FingerConfig`;
+`dexcanvas/policy/` never imports `dexcanvas/ml/`.
+
+```
+object geometry + task --> [ml: RandomForest/XGBoost] --> FingerConfig --> [policy: BC + PPO] --> actions
+        (which fingers?)                                      (how to use them?)
+```
+
+### 9.1 Selector (`dexcanvas/ml/`)
+
+```bash
+# 1. label all 31 finger subsets per trajectory (geometry metrics + Genesis pick-and-drop)
+dexcanvas ml build traj_00000001 traj_00000002 ... --out rows.jsonl --action-vocab pinch,power
+#    add --geometry-only to skip Genesis (labels then come from geometry alone)
+# 2. grouped cross-validation report, then fit and save
+dexcanvas ml train --data rows.jsonl --out finger_selector.joblib --feature-set base --action-vocab pinch,power
+# 3. new object -> smallest predicted-feasible subset
+dexcanvas ml predict traj_00000099 --model finger_selector.joblib
+```
+
+- **Features:** object (PCA box extents/ratios, hull volume/area, sphericity/linearity/planarity,
+  radial histogram; rotation-invariant, from sampled surface points), task (lift, transport,
+  friction, action label) and subset (which fingers). A `contact` feature set adds contact area,
+  uniqueness, persistence, force distribution and the geometric metrics.
+- **`base` vs `contact`:** contact features need a demonstration of the object, which a genuinely
+  new object does not have. `base` is the deployable model; `contact` only works when you can
+  pass a demonstration/grasp proposal, and refuses to run without one.
+- **Labels:** each row records its `source`: `geometry` (failed geometry, free negative),
+  `physical` (Genesis result), `untested` (budget ran out, **unlabelled**), `control_failed`
+  (all-finger control failed, so physics is not trusted, **unlabelled**). The minimum count is
+  left empty rather than guessed when a smaller subset is unlabelled.
+- **Evaluation:** `GroupKFold` by object category, so objects are never in both train and test.
+  Reported on all rows and physical-only rows separately (geometry negatives inflate accuracy),
+  with a "smallest predicted-feasible subset is truly feasible" rate and a baseline comparison.
+- **Inference:** choose the smallest subset with P(feasible) >= threshold (ties: higher P). If none
+  reaches it, the most likely subset is returned with a `FALLBACK` flag.
+
+### 9.2 Policy (`dexcanvas/policy/`, needs `torch`)
+
+```bash
+dexcanvas policy train traj_00000099 --model finger_selector.joblib --out policy.pt   # uses the selector
+dexcanvas policy train traj_00000099 --fingers thumb+index --fingers thumb+index+middle --out policy.pt
+dexcanvas policy eval  traj_00000099 --fingers thumb+index --policy policy.pt
+```
+
+- One network for every configuration: observations/actions use the fixed 28-DoF layout, removed
+  fingers are zero-padded, the 5-bit finger mask is in the observation, and the action mask is
+  derived from it inside the network, so removed DoFs always output exactly 0.
+- Actions are bounded target deltas (`spec.SCALE`); episodes have a fixed horizon.
+- **BC:** the scripted pick-and-drop plan is replayed as actions with Gaussian noise; only
+  successful episodes are kept. **PPO:** initialised from BC, reward = object-path tracking +
+  contact bonus - object-lost penalty, with a small BC regulariser.
+- Success uses the same pass/fail logic as the scripted physical test.
+
+### 9.3 Limits (read before trusting numbers)
+
+- Written and unit-tested offline. **Not executed here:** Genesis (batched envs, `get_contacts`
+  shape, per-env reset), `torch` code (`learn.py`), XGBoost, trimesh sampling. Expect to fix API
+  details in `policy/env.py` (`_batched_*` helpers) on first run.
+- ML tests use synthetic data with rule-based labels; they prove the plumbing, not accuracy on
+  DexCanvas. DexCanvas has only ~22 object categories, so grouped CV has few groups and
+  generalisation to genuinely new shapes is uncertain.
+- The expert is a scripted plan for one object/trajectory; if it never succeeds for a config,
+  `policy train` stops with an error instead of training on nothing. Plain BC (no DAgger) and
+  PD gains / reward weights / thresholds are untuned defaults.
+- The policy is trained for one object at a time (object descriptor is only a weak hint).
