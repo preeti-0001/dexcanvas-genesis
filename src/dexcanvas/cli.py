@@ -146,6 +146,7 @@ def _obj_points(assets, t, n=2048):
 
 
 def cmd_ml(s: Settings, a) -> int:
+    from .interface import all_subsets
     from .ml import dataset as D
     from .ml import train as T
 
@@ -154,10 +155,17 @@ def cmd_ml(s: Settings, a) -> int:
         from .grasp.physical import PhysicalParams, build_plan, run_in_genesis
 
         _, _, loader, assets = _services(s)
-        pp, thr, out = PhysicalParams(), GeoThresholds(), Path(a.out)
+        pp, thr = PhysicalParams(), GeoThresholds()
+        out = D.rows_path(Path(a.out), a.subsets)          # one row file per subset mode
+        done = D.existing_keys(out)                         # (traj, fingers) already stored
+        done_trajs = {k[0] for k in done}
         vocab = a.action_vocab.split(",") if a.action_vocab else []
-        for tid in range(1,a.last_trajectory_id,1):
-            tid = f"traj_{tid:08g}"
+        print(f"[ml build] subsets={a.subsets} -> {out} ({len(done)} rows already there)")
+        for n in range(1, a.last_trajectory_id + 1):
+            tid = f"traj_{n:08d}"
+            if a.subsets == "all" and all((tid, "+".join(c)) in done for c in all_subsets()):
+                print(f"{tid}: all 31 rows already in {out}, skipped")
+                continue
             t = loader.load(tid)
             runner = None
             if not a.geometry_only:
@@ -168,11 +176,21 @@ def cmd_ml(s: Settings, a) -> int:
 
                 def runner(fingers, removed, t=t, plan=plan, urdf=urdf, mesh=mesh):
                     return run_in_genesis(t, plan, urdf, mesh, fingers, removed, work, pp, cpu=a.cpu)
-            rows = D.build_trajectory_dataset(t, runner, _obj_points(assets, t), pp, thr, vocab,
-                                              physical_budget=a.physical_budget)
+            try:
+                rows = D.build_trajectory_dataset(t, runner, _obj_points(assets, t), pp, thr, vocab,
+                                                  physical_budget=a.physical_budget,
+                                                  subset_mode=a.subsets, skip=done)
+            except ValueError as exc:                       # e.g. no finger contacts at all
+                print(f"{tid}: skipped ({exc})")
+                continue
+            if not rows:
+                print(f"{tid}: all rows already in {out}, skipped")
+                continue
             D.save_rows(rows, out)
+            done.update(D.row_key(r) for r in rows)
             n_ok = sum(r["feasible"] == 1 for r in rows)
-            print(f"{tid}: {len(rows)} subsets, {n_ok} feasible -> {out}")
+            new = "partly new" if tid in done_trajs else "new"
+            print(f"{tid}: {len(rows)} {new} rows, {n_ok} feasible -> {out}")
         return 0
 
     if a.ml_cmd == "train":
@@ -363,10 +381,15 @@ def main(argv: list[str] | None = None) -> int:
 
     sp = sub.add_parser("ml", help="learned finger-subset selector")
     ms = sp.add_subparsers(dest="ml_cmd", required=True)
-    b = ms.add_parser("build", help="label all 31 finger subsets of trajectories -> JSONL")
-    b.add_argument("--last_trajectory_id",type=int,choices=range(1, 111857),default=10); b.add_argument("--out", default="ml_rows.jsonl")
+    b = ms.add_parser("build", help="label finger subsets of trajectories -> JSONL (one file per --subsets mode)")
+    b.add_argument("--last_trajectory_id", type=int, choices=range(1, 111857), default=10, metavar="N",
+                   help="build traj_00000001 .. traj_N (inclusive), 1..111856"); b.add_argument("--out", default="ml_rows.jsonl")
     b.add_argument("--geometry-only", action="store_true"); b.add_argument("--cpu", action="store_true")
     b.add_argument("--physical-budget", type=int, default=8)
+    b.add_argument("--subsets", choices=["existing", "all"], default="existing",
+                   help="existing: only subsets of the fingers that touch the object in the trajectory; "
+                        "all: all 31 finger subsets. Rows go to <out>_existing.jsonl / <out>_all31.jsonl; "
+                        "rows already in that file (same trajectory + fingers) are not rebuilt")
     b.add_argument("--action-vocab", help="comma list of action labels, e.g. pinch,power")
     tr = ms.add_parser("train", help="grouped CV report + fit")
     tr.add_argument("--data", required=True); tr.add_argument("--out", default="finger_selector.joblib")
@@ -384,7 +407,7 @@ def main(argv: list[str] | None = None) -> int:
                        "omit to use the ML selector via --model")
         q.add_argument("--model", help="finger_selector.joblib (used when --fingers is omitted)")
         q.add_argument("--n-envs", type=int, default=32); q.add_argument("--cpu", action="store_true")
-        q.add_argument("--viewer", action="store_true"); q.add_argument("--device", default="cpu")
+        q.add_argument("--viewer", action="store_true"); q.add_argument("--device", default="cuda")
         if name == "train":
             q.add_argument("--out", default="policy.pt"); q.add_argument("--bc-noise", type=float, default=0.3)
             q.add_argument("--bc-rounds", type=int, default=4); q.add_argument("--bc-epochs", type=int, default=200)
@@ -407,7 +430,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--arm", action="append", default=[], help="exp 4: NAME=fingers, e.g. full=thumb+index+middle+ring+pinky")
     sp.add_argument("--reference", default="full"); sp.add_argument("--seeds", type=int, default=3)
     sp.add_argument("--n-envs", type=int, default=32); sp.add_argument("--demos", type=int, default=32)
-    sp.add_argument("--ppo-iters", type=int, default=100); sp.add_argument("--device", default="cpu")
+    sp.add_argument("--ppo-iters", type=int, default=100); sp.add_argument("--device", default="cuda")
     sp.add_argument("--margin", type=float, default=0.10)
     sp.add_argument("--exp4-summary", help="exp 5: path to exp4_policy/summary.json")
     sp.set_defaults(fn=cmd_experiment)

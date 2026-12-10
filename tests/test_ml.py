@@ -9,8 +9,9 @@ from dexcanvas.grasp.physical import PhysicalParams, PhysicalResult
 from dexcanvas.interface import FingerConfig, all_subsets
 from dexcanvas.loader import row_to_trajectory
 from dexcanvas.ml import features as F
-from dexcanvas.ml.dataset import (build_trajectory_dataset, feature_columns, load_rows, min_count_label,
-                                  save_rows, subset_matrix, trajectory_matrix, SubsetRecord)
+from dexcanvas.ml.dataset import (build_trajectory_dataset, existing_keys, feature_columns, load_rows,
+                                  min_count_label, row_key, rows_path, save_rows, subset_matrix,
+                                  trajectory_matrix, SubsetRecord)
 from dexcanvas.model import FINGERS
 
 
@@ -154,6 +155,44 @@ def test_jsonl_roundtrip(rows, tmp_path):
     save_rows(rows[:40], p, append=False)
     back = load_rows(p)
     assert back[0]["features"] == rows[0]["features"] and len(back) == 40
+
+
+def test_subset_modes_existing_vs_all():
+    t, pts, power = synth(2)                                   # pinch: only thumb + index touch
+    calls = []
+    run = fake_runner(power)
+    spy = lambda f, r: (calls.append(f), run(f, r))[1]        # noqa: E731
+    ex = build_trajectory_dataset(t, spy, pts, PhysicalParams(), GeoThresholds(), VOCAB, subset_mode="existing")
+    assert {r["fingers"] for r in ex} == {"thumb", "index", "thumb+index"}
+    assert calls[0] == tuple(FINGERS)                          # control is still the full hand
+    assert all(r["subset_mode"] == "existing" for r in ex)
+    al = build_trajectory_dataset(t, run, pts, PhysicalParams(), GeoThresholds(), VOCAB, subset_mode="all")
+    assert len(al) == 31 and all(r["subset_mode"] == "all" for r in al)
+    with pytest.raises(ValueError):
+        build_trajectory_dataset(t, run, pts, PhysicalParams(), GeoThresholds(), VOCAB, subset_mode="some")
+
+
+def test_rows_path_separates_modes(tmp_path):
+    out = tmp_path / "rows.jsonl"
+    assert rows_path(out, "all").name == "rows_all31.jsonl"
+    assert rows_path(out, "existing").name == "rows_existing.jsonl"
+
+
+def test_existing_rows_are_not_rebuilt(tmp_path):
+    t, pts, power = synth(6)
+    p = tmp_path / "rows_all31.jsonl"
+    first = build_trajectory_dataset(t, fake_runner(power), pts, PhysicalParams(), GeoThresholds(), VOCAB)
+    save_rows(first[:10], p)                                    # pretend a run stopped part-way
+    done = existing_keys(p)
+    rest = build_trajectory_dataset(t, fake_runner(power), pts, PhysicalParams(), GeoThresholds(), VOCAB,
+                                    skip=done)
+    assert len(rest) == 21 and not {row_key(r) for r in rest} & done
+    save_rows(rest, p)
+    calls = []
+    again = build_trajectory_dataset(t, lambda f, r: calls.append(f), pts, PhysicalParams(), GeoThresholds(),
+                                     VOCAB, skip=existing_keys(p))
+    assert again == [] and calls == []                          # nothing rebuilt, no physics run
+    assert len(load_rows(p)) == 31 and existing_keys(tmp_path / "missing.jsonl") == set()
 
 
 # ---- training and inference (real scikit-learn) -----------------------------------------------

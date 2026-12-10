@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
+from itertools import combinations
 from typing import Callable
 
 import numpy as np
@@ -43,11 +44,29 @@ class SubsetRecord:
     source: str = "untested"
 
 
+SUBSET_MODES = ("existing", "all")
+
+
+def candidate_subsets(imp: FingerImportance, mode: str = "all") -> list[tuple[str, ...]]:
+    """Finger subsets to label for one trajectory.
+
+    all       the 31 non-empty subsets of the five fingers
+    existing  only subsets of the fingers that actually touch the object in this trajectory
+              (2^k - 1 subsets for k touching fingers); fingers that never touch are always absent
+    """
+    if mode == "all":
+        return all_subsets()
+    if mode == "existing":
+        base = [f for f in FINGERS if f in imp.fingers]
+        return [c for k in range(1, len(base) + 1) for c in combinations(base, k)]
+    raise ValueError(f"subset mode must be one of {SUBSET_MODES}, got {mode!r}")
+
+
 def label_trajectory(t: Trajectory, runner: Runner | None, pp: PhysicalParams,
-                     thr: GeoThresholds, imp: FingerImportance, physical_budget: int = 8
-                     ) -> list[SubsetRecord]:
+                     thr: GeoThresholds, imp: FingerImportance, physical_budget: int = 8,
+                     subsets: list[tuple[str, ...]] | None = None) -> list[SubsetRecord]:
     ctx = GeometryContext(t)
-    recs = {s: SubsetRecord(s, ctx.evaluate(s), False) for s in all_subsets()}
+    recs = {s: SubsetRecord(s, ctx.evaluate(s), False) for s in (subsets or all_subsets())}
     for r in recs.values():
         r.geometry_pass = r.geometry.passes(thr)
         if not r.geometry_pass:
@@ -59,16 +78,18 @@ def label_trajectory(t: Trajectory, runner: Runner | None, pp: PhysicalParams,
     full = tuple(FINGERS)
     removed_of = lambda s: tuple(f for f in FINGERS if f not in s)  # noqa: E731
 
-    # control first: if the full hand cannot do the task here, physical labels mean nothing
+    # control first (always the unmodified five-finger hand, even when only a subset of the
+    # fingers is being labelled): if it cannot do the task, physical labels mean nothing
     control = runner(full, ())
     ok = control.success(pp)
-    recs[full].physical = control
+    if full in recs:
+        recs[full].physical = control
     if not ok:
         for r in recs.values():
             if r.geometry_pass:
                 r.source = "control_failed"
         return list(recs.values())
-    if recs[full].geometry_pass:
+    if full in recs and recs[full].geometry_pass:
         recs[full].feasible, recs[full].source = 1, "physical"
 
     cands = [r for r in recs.values() if r.geometry_pass and r.source == "untested"]
@@ -112,11 +133,23 @@ def trajectory_rows(t: Trajectory, records: list[SubsetRecord], imp: FingerImpor
 
 def build_trajectory_dataset(t: Trajectory, runner: Runner | None, obj_points: np.ndarray,
                              pp: PhysicalParams, thr: GeoThresholds, action_vocab: list[str],
-                             physical_budget: int = 8) -> list[dict]:
+                             physical_budget: int = 8, subset_mode: str = "all",
+                             skip: set[tuple[str, str]] | None = None) -> list[dict]:
+    """Rows for one trajectory. ``subset_mode`` is ``"all"`` (31 subsets) or ``"existing"``
+    (subsets of the touching fingers only). Rows whose (traj, fingers) key is in ``skip`` are
+    not built; if every candidate is in ``skip`` nothing is labelled or simulated."""
     imp = compute_importance(t)           # raises ValueError for trajectories without finger contacts
+    subsets = candidate_subsets(imp, subset_mode)
+    if skip and all((t.trajectory_id, "+".join(s)) in skip for s in subsets):
+        return []
     task = F.task_features(pp.lift_m, pp.transport_m, pp.friction, t.action_label, action_vocab)
-    recs = label_trajectory(t, runner, pp, thr, imp, physical_budget)
-    return trajectory_rows(t, recs, imp, obj_points, task)
+    recs = label_trajectory(t, runner, pp, thr, imp, physical_budget, subsets)
+    rows = trajectory_rows(t, recs, imp, obj_points, task)
+    for r in rows:
+        r["subset_mode"] = subset_mode
+    if skip:
+        rows = [r for r in rows if row_key(r) not in skip]
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -127,6 +160,25 @@ def save_rows(rows: list[dict], path: Path, append: bool = True) -> None:
     with open(path, "a" if append else "w") as fh:
         for r in rows:
             fh.write(json.dumps(r) + "\n")
+
+
+def row_key(row: dict) -> tuple[str, str]:
+    """Identity of a row: one trajectory, one finger subset."""
+    return row["traj"], row["fingers"]
+
+
+def existing_keys(path: Path) -> set[tuple[str, str]]:
+    """Keys of the rows already stored in ``path`` (empty set if the file does not exist)."""
+    if not Path(path).exists():
+        return set()
+    return {row_key(r) for r in load_rows(path)}
+
+
+def rows_path(out: Path, subset_mode: str) -> Path:
+    """Separate row file per subset mode: rows.jsonl -> rows_existing.jsonl / rows_all31.jsonl."""
+    out = Path(out)
+    tag = {"existing": "existing", "all": "all31"}[subset_mode]
+    return out.with_name(f"{out.stem}_{tag}{out.suffix or '.jsonl'}")
 
 
 def load_rows(path: Path) -> list[dict]:

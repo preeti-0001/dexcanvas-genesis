@@ -84,7 +84,7 @@ dexcanvas replay traj_00000001 --dry-run               # 4. load + assets + chec
 dexcanvas replay traj_00000001 --validate-sim --no-viewer   # 5. Genesis FK vs recorded keypoints
 dexcanvas replay traj_00000001                         # 6. interactive viewer
 dexcanvas replay traj_00000001 --record out.mp4 --speed 0.25   # 7. slow-motion video
-dexcanvas official traj_00000001 --python ~/venvs/rerun/bin/python   # 8. authors' replay as reference
+dexcanvas official traj_00000001                       # 8. authors' replay as reference
 dexcanvas clean                                        # wipe the temp cache
 ```
 
@@ -195,11 +195,16 @@ object geometry + task --> [ml: RandomForest/XGBoost] --> FingerConfig --> [poli
 ### 9.1 Selector (`dexcanvas/ml/`)
 
 ```bash
-# 1. label all 31 finger subsets per trajectory (geometry metrics + Genesis pick-and-drop)
-dexcanvas ml build --last_trajectory_id 18 --out rows.jsonl --action-vocab pinch,power
+# 1. label finger subsets till trajectory id 1118 (geometry metrics + Genesis pick-and-drop)
+dexcanvas ml build --last_trajectory_id 11187 --out rows.jsonl --subsets existing --action-vocab pinch,power
+#    --subsets all       all 31 subsets               -> rows_all31.jsonl
+#    --subsets existing  only subsets of the fingers that touch the object in that trajectory
+#                        (2^k - 1 for k touching fingers) -> rows_existing.jsonl
+#    rows already in the target file (same trajectory + fingers) are not rebuilt, so an
+#    interrupted or extended run (bigger --last_trajectory_id) only adds what is missing
 #    add --geometry-only to skip Genesis (labels then come from geometry alone)
 # 2. grouped cross-validation report, then fit and save
-dexcanvas ml train --data rows.jsonl --out finger_selector.joblib --feature-set base --action-vocab pinch,power
+dexcanvas ml train --data rows_existing.jsonl --out finger_selector.joblib --feature-set base --action-vocab pinch,power
 # 3. new object -> smallest predicted-feasible subset
 dexcanvas ml predict traj_00000099 --model finger_selector.joblib
 ```
